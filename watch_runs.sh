@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Usage: ./watch_runs.sh <log of the experiment script>
+#
+# Watches a running calvin_ubench.sh campaign and prints one line per event:
+#  - each run whose site logs are all complete, checked by check_run.py
+#    (OK, or SUSPECT with the reasons);
+#  - each finished load (records inserted, failures);
+#  - the errors and saturation stops of the harness, from its log.
+# Only the runs and loads that finish after it starts are reported.  Meant to
+# be streamed into a monitor (e.g. Claude Code's Monitor tool) for the whole
+# campaign: act on the first SUSPECT line instead of letting it run for hours.
+
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+cd "${DIR}" || exit 1
+LOG=$1
+DIRS="logs/calvin_ubench logs/calvin_ubench/duration"
+
+seen=$(mktemp)
+trap 'rm -f "${seen}"; kill 0' EXIT
+for d in ${DIRS}; do
+    ls ${d}/*_Ashburn.dat 2>/dev/null | sed 's/_Ashburn\.dat$//'
+    ls ${d}/*.load 2>/dev/null
+done > "${seen}"
+
+if [ -n "${LOG}" ]; then
+    tail -n 0 -F "${LOG}" 2>/dev/null \
+        | grep -E --line-buffered "ERROR|Saturated|SLA throughput|Killed|Rate mode" \
+        | sed -u 's/^/HARNESS /' &
+fi
+
+while true; do
+    for d in ${DIRS}; do
+        for f in ${d}/*_Ashburn.dat; do
+            [ -f "${f}" ] || continue
+            p=${f%_Ashburn.dat}
+            grep -qxF "${p}" "${seen}" && continue
+            n=$(grep -l "^\[OVERALL\], RunTime" ${p}_[A-Z]*.dat 2>/dev/null | wc -l)
+            [ "${n}" -ge 5 ] || continue
+            echo "${p}" >> "${seen}"
+            python3 "${DIR}/check_run.py" "${p}"
+        done
+        for l in ${d}/*.load; do
+            [ -f "${l}" ] || continue
+            grep -qxF "${l}" "${seen}" && continue
+            grep -q "^\[OVERALL\], RunTime" "${l}" || continue
+            echo "${l}" >> "${seen}"
+            ops=$(grep -h "^\[INSERT\], Operations" "${l}" | cut -d, -f3 | tr -d ' ')
+            failed=$(grep -h "^\[INSERT-FAILED\], Operations" "${l}" | cut -d, -f3 | tr -d ' ')
+            rc=$(grep -o "recordcount=[0-9]*" "${l}" | head -1)
+            echo "LOAD $(basename "${l}"): inserted=${ops:-?} failed=${failed:-0} ${rc}" \
+                 "runtime=$(grep -h '^\[OVERALL\], RunTime' "${l}" | cut -d, -f3 | tr -d ' ')ms"
+        done
+    done
+    sleep 20
+done

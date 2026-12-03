@@ -14,7 +14,9 @@ done
 # target: the offered rate (YCSB -p target, ops/s per client process, i.e. per
 # site), empty for an unthrottled (closed-loop) run.  Last, so that the
 # positions of the other columns do not change.
-header="$header,failed,fast_path,medium_path,slow_path,ephemeral_path,partitions,mp,target"
+# run: the timestamp of the run (its log name), which tells the repeats of a
+# configuration apart.
+header="$header,failed,fast_path,medium_path,slow_path,ephemeral_path,partitions,mp,target,run"
 echo "$header"
 
 # Process a single file, outputting CSV rows
@@ -59,7 +61,7 @@ process_file() {
     awk -v protocol="$protocol" -v nodes="$nodes" \
         -v workload="$workload" -v dc="$dc" \
         -v fast_path="$fast_path" -v medium_path="$medium_path" \
-        -v slow_path="$slow_path" -v ephemeral_path="$ephemeral_path" '
+        -v slow_path="$slow_path" -v ephemeral_path="$ephemeral_path" -v run="$timestamp" '
     BEGIN {
         clients       = "unknown"
         conflict_rate = "NA"
@@ -222,7 +224,7 @@ process_file() {
                 fail = (op in op_fail) ? op_fail[op] : 0
                 total = succ + fail
                 if (total > 0) failed_pct = fail / total * 100
-                print row "," sprintf("%.4f", failed_pct) "," fast_path "," medium_path "," slow_path "," ephemeral_path "," partitions "," mp "," target
+                print row "," sprintf("%.4f", failed_pct) "," fast_path "," medium_path "," slow_path "," ephemeral_path "," partitions "," mp "," target "," run
             }
         }
     }

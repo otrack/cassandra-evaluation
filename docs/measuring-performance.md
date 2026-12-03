@@ -141,9 +141,11 @@ The methodology:
    Any lag of the schedule is then charged to the system [3].
 4. **Report end-to-end latency percentiles per site.** Define the SLA on p99 at
    the worst site.
-5. **Report the SLA throughput**, the highest rate meeting the SLA, and stop
-   the sweep at the first violation. Show the latency-throughput curve up to
-   the SLA line.
+5. **Report the SLA throughput**, the highest rate meeting the SLA, for a few
+   bounds (e.g. p99 ≤ 1, 2 and 3 s), so that the sensitivity of the ranking to
+   the bound is visible. Sweep until saturation rather than stopping at the
+   first violation, and show the whole latency-throughput curve with the SLA
+   lines.
 6. **State the model in the paper:** long-lived sessions, one transaction in
    flight per session, a fixed rate, and latency measured end to end from the
    intended time.
@@ -188,10 +190,15 @@ binding with `-Djdk.tracePinnedThreads=full`.
 The rate mode is the default: `--rates` (or `--min-rate`/`--max-rate`, ×1.5),
 `--slo` and `--slo-pct` (default p99 ≤ `calvin.slo_ms` at the worst site),
 `--headroom` (threads per site = rate × H × SLA, capped at
-`calvin.max_threads`) and `--arrival`. A sweep stops at the first rate where
-the SLA breaks, the achieved throughput falls under 90% of the offered rate, or
-over 1% of the transactions fail. The SLA throughputs are in
-`results/calvin_ubench_sla.csv`. `--clients` or `--ramp` select the former
+`calvin.max_threads`) and `--arrival`. A sweep runs until the system
+saturates: p99 at the worst site above `--stop-ms` (5 s), the achieved
+throughput under 90% of the offered rate, or over 1% of failed transactions.
+The SLA is applied afterwards, not to the sweep: `--slo=1000,2000,3000` gives
+the SLA throughput under each bound (the last rate before the first one
+breaking it) in `results/calvin_ubench_sla.csv`, and the plot draws every
+bound. Stopping at the first SLA violation would tie a costly campaign to one
+bound, and leave no curve at all for a system that breaks it at the lowest
+rate. `--clients` or `--ramp` select the former
 closed-loop sweep.
 
 ## References

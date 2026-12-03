@@ -17,9 +17,11 @@ contention, CI=0.01, then low contention, CI=0.0001), side by side:
 - Rate mode (the logs of a rate sweep, whose results have a target column): one point
   per offered rate per site instead, the latency measured from the intended start time
   of each transaction (the intended-tx-readmodifywrite rows) and taken at the worst site
-  rather than averaged, as the SLA is.  --slo=MS draws the SLA as a dashed line, circles
+  rather than averaged, as the SLA is.  --slo=MS[,MS...] draws each SLA bound as a dashed line, circles
   the last point of each curve meeting it, and writes the SLA throughputs to a table
-  next to the plot (<output>_sla.tex); --slo-pct and --arrival go to the caption.
+  next to the plot (<output>_sla.tex, one column per contention index and bound); the first bound gets
+  the circles.  A point breaks every bound once its throughput is under 90% of the offered rate.
+  --slo-pct and --arrival go to the caption.
 
 Given the results of the scale phase, it also generates the analogue of Figure 5,
 one graph per contention index, with the total throughput (top) and the
@@ -45,7 +47,7 @@ CI_LABELS = {0.01: "High contention (CI=0.01)", 0.0001: "Low contention (CI=0.00
 
 
 def usage_and_exit():
-    print("Usage: python calvin_ubench.py [--pareto] [--latency=pN] [--records=N] [--slo=MS] [--slo-pct=pN]"
+    print("Usage: python calvin_ubench.py [--pareto] [--latency=pN] [--records=N] [--slo=MS[,MS...]] [--slo-pct=pN]"
           " [--arrival=deterministic|poisson] results.csv output.tex [scale_results.csv scale_output.tex]")
     sys.exit(1)
 
@@ -82,7 +84,7 @@ def ci_label(ci):
 
 def main():
     pareto, latency, records = False, 'p50', None
-    slo, slo_pct, arrival = None, 'p99', None
+    slos, slo_pct, arrival = [], 'p99', None
     args = []
     for a in sys.argv[1:]:
         if a in ('--pareto', '-pareto'):
@@ -93,7 +95,7 @@ def main():
                 usage_and_exit()
         elif a.startswith('--slo='):
             try:
-                slo = float(a.split('=', 1)[1])
+                slos = [float(b) for b in a.split('=', 1)[1].split(',') if b]
             except ValueError:
                 usage_and_exit()
         elif a.startswith('--slo-pct='):
@@ -112,13 +114,14 @@ def main():
     if len(args) not in (2, 4):
         usage_and_exit()
 
-    plot_saturation(args[0], args[1], pareto, latency, records, slo, slo_pct, arrival)
+    plot_saturation(args[0], args[1], pareto, latency, records, slos, slo_pct, arrival)
     if len(args) == 4:
         plot_scale(args[2], args[3])
 
 
 def plot_saturation(results_csv, output_tikz, pareto=False, latency='p50', records=None,
-                    slo=None, slo_pct='p99', arrival=None):
+                    slos=(), slo_pct='p99', arrival=None):
+    slos = list(slos or [])
     df = pd.read_csv(results_csv)
     df = drop_unsound_rows(df, label='calvin_ubench')
 
@@ -161,27 +164,40 @@ def plot_saturation(results_csv, output_tikz, pareto=False, latency='p50', recor
     data = {}
     plotted_clients = set()
     curve_last = []  # the largest number of clients (rate) of each curve
-    sla = {}  # rate mode with an SLA: (ci, proto) -> the last point meeting it
+    spread = {}  # rate mode with repeats: (ci, proto, point) -> the (min, max) latency of the repeats
+    offered = {}  # rate mode: (ci, proto, point) -> the offered rate, summed over the sites
+    sla = {}  # rate mode with SLAs: (slo, ci, proto) -> the last point meeting it
     for ci in ci_values:
         for proto in raw_protocols:
             subset = df[(df['protocol'] == proto) & (df['ci'] == ci)]
             points = []
             for clients in sorted(subset[key].unique().tolist()):
                 rows = subset[subset[key] == clients]
-                tput = rows['tput_f'].sum()
-                lat = rows['median_latency_ms'].max() if rate_mode else rows['median_latency_ms'].mean()
+                if rate_mode and 'run' in rows.columns and rows['run'].nunique() > 1:
+                    # Repeats of the rate: per run, the throughput summed over the sites and the worst
+                    # latency; the point is their median, its bar their range
+                    runs = rows.groupby('run').agg(tput=('tput_f', 'sum'), lat=('median_latency_ms', 'max'))
+                    tput, lat = runs['tput'].median(), runs['lat'].median()
+                    spread[(ci, proto, (tput, lat))] = (runs['lat'].min(), runs['lat'].max())
+                    sites = len(rows) // len(runs)
+                else:
+                    tput = rows['tput_f'].sum()
+                    lat = rows['median_latency_ms'].max() if rate_mode else rows['median_latency_ms'].mean()
+                    sites = len(rows)
                 if tput > 0 and lat > 0:
                     points.append((tput, lat))
+                    if rate_mode:
+                        offered[(ci, proto, (tput, lat))] = clients * sites
                     plotted_clients.add(clients)
                     last = clients
             if points:
                 curve_last.append(last)
-            if rate_mode and slo is not None:
-                # The sweep stops at the first rate breaking the SLA
+            for slo in (slos if rate_mode else []):
+                # The SLA throughput: the last rate before the first one breaking the bound, or saturating
                 for point in points:
-                    if point[1] > slo:
+                    if point[1] > slo or point[0] < 0.9 * offered[(ci, proto, point)]:
                         break
-                    sla[(ci, proto)] = point
+                    sla[(slo, ci, proto)] = point
             data[(ci, proto)] = pareto_frontier(points) if pareto else points
 
     protocol_colors = load_protocol_colors()
@@ -210,8 +226,9 @@ def plot_saturation(results_csv, output_tikz, pareto=False, latency='p50', recor
         for section, ci in enumerate(ci_values):
             points = [p for proto in raw_protocols for p in data[(ci, proto)]]
             xmax = max((t for t, _ in points), default=1000) * 1.1
-            ymax = max([l for _, l in points] + ([slo] if slo else []), default=100) * 1.5
-            ymin = min([l for _, l in points] + ([slo] if slo else []), default=10) / 1.5
+            highs = [spread[k][1] for k in spread if k[0] == ci]
+            ymax = max([l for _, l in points] + slos + highs, default=100) * 1.5
+            ymin = min([l for _, l in points] + slos, default=10) / 1.5
             f.write("      \\nextgroupplot[\n")
             f.write(f"        title={{{ci_label(ci)}}},\n")
             if section == 0:
@@ -223,25 +240,38 @@ def plot_saturation(results_csv, output_tikz, pareto=False, latency='p50', recor
                 if not data[(ci, proto)]:
                     continue
                 col = get_protocol_color(proto, protocol_colors, idx)
-                f.write(f"      \\addplot+[{col}, mark=*, mark options=fill={col}, thick] table {{\n")
-                for tput, lat in data[(ci, proto)]:
-                    f.write(f"        {tput:.2f} {lat:.2f}\n")
+                bars = any((ci, proto, pt) in spread for pt in data[(ci, proto)])
+                if bars:
+                    # The range of the repeats, as asymmetric error bars on the latency
+                    f.write(f"      \\addplot+[{col}, mark=*, mark options=fill={col}, thick,"
+                            " error bars/.cd, y dir=both, y explicit] table[x=x, y=y, y error plus=ep,"
+                            " y error minus=em] {\n        x y ep em\n")
+                    for tput, lat in data[(ci, proto)]:
+                        lo, hi = spread.get((ci, proto, (tput, lat)), (lat, lat))
+                        f.write(f"        {tput:.2f} {lat:.2f} {hi - lat:.2f} {lat - lo:.2f}\n")
+                else:
+                    f.write(f"      \\addplot+[{col}, mark=*, mark options=fill={col}, thick] table {{\n")
+                    for tput, lat in data[(ci, proto)]:
+                        f.write(f"        {tput:.2f} {lat:.2f}\n")
                 f.write("      };\n\n")
-                if (ci, proto) in sla:
-                    # The SLA throughput: the last point of the curve meeting the SLA
-                    tput, lat = sla[(ci, proto)]
+                if slos and (slos[0], ci, proto) in sla:
+                    # The SLA throughput under the first bound: the last point of the curve meeting it
+                    tput, lat = sla[(slos[0], ci, proto)]
                     f.write(f"      \\addplot+[{col}, only marks, mark=o, mark size=4pt, thick, forget plot]"
                             f" coordinates {{({tput:.2f},{lat:.2f})}};\n")
-            if slo is not None:
+            for k, slo in enumerate(slos):
                 f.write(f"      \\addplot[gray, dashed, thick, forget plot] coordinates {{(0,{slo:g}) ({xmax:.2f},{slo:g})}};\n")
-                f.write(f"      \\node[gray, anchor=south east, font=\\scriptsize] at (axis cs:{xmax:.2f},{slo:g})"
+                # Labels at alternate ends, so that close bounds do not overlap
+                end = f"anchor=south east] at (axis cs:{xmax:.2f},{slo:g})" if k % 2 == 0 \
+                    else f"anchor=south west] at (axis cs:0,{slo:g})"
+                f.write(f"      \\node[gray, font=\\scriptsize, {end}"
                         f" {{SLA {slo_pct} $\\le$ {slo:g}\\,ms}};\n")
 
         f.write("    \\end{groupplot}\n")
         f.write("  \\end{tikzpicture}\n")
         # The range of clients per site tested, over every protocol
         if rate_mode:
-            clients_range = rate_text(df, sorted(plotted_clients), curve_last, slo, slo_pct, arrival)
+            clients_range = rate_text(df, sorted(plotted_clients), curve_last, slos, slo_pct, arrival)
         else:
             clients_range = sweep_text(sorted(plotted_clients), curve_last)
         caption, note = saturation_caption(df, ci_values, latency, clients_range, pareto, records, rate_mode)
@@ -252,23 +282,28 @@ def plot_saturation(results_csv, output_tikz, pareto=False, latency='p50', recor
 
     print(f"Generated {output_tikz}")
     if sla:
-        write_sla_table(sla, ci_values, protocol_order, protocol_aliases, slo, slo_pct,
+        write_sla_table(sla, ci_values, protocol_order, protocol_aliases, slos, slo_pct,
                         output_tikz[:-4] + "_sla.tex" if output_tikz.endswith(".tex") else output_tikz + "_sla")
 
 
-def write_sla_table(sla, ci_values, protocol_order, protocol_aliases, slo, slo_pct, output_tex):
-    """A table of the SLA throughput of each protocol at each contention index."""
+def write_sla_table(sla, ci_values, protocol_order, protocol_aliases, slos, slo_pct, output_tex):
+    """A table of the SLA throughput of each protocol, for each contention index and SLA bound."""
+    cols = [(ci, slo) for ci in ci_values for slo in slos]
     with open(output_tex, 'w') as f:
-        f.write("\\begin{tabular}{l" + "r" * len(ci_values) + "}\n")
+        f.write("\\begin{tabular}{l" + "r" * len(cols) + "}\n")
         f.write("  \\hline\n")
-        f.write("  System & " + " & ".join(f"CI={ci:g}" for ci in ci_values) + " \\\\\n")
+        f.write("  & " + " & ".join(f"\\multicolumn{{{len(slos)}}}{{c}}{{CI={ci:g}}}" for ci in ci_values)
+                + " \\\\\n")
+        f.write(f"  System ({slo_pct} $\\le$) & " + " & ".join(f"{slo / 1000:g}\\,s" for _, slo in cols)
+                + " \\\\\n")
         f.write("  \\hline\n")
         for proto in protocol_order:
-            cells = [f"{sla[(ci, proto)][0]:,.0f}" if (ci, proto) in sla else "--" for ci in ci_values]
+            cells = [f"{sla[(slo, ci, proto)][0]:,.0f}" if (slo, ci, proto) in sla else "0" for ci, slo in cols]
             f.write(f"  {protocol_aliases.get(proto, proto)} & " + " & ".join(cells) + " \\\\\n")
         f.write("  \\hline\n")
         f.write("\\end{tabular}\n")
-        f.write(f"% SLA throughput (tx/s, summed over the sites): {slo_pct} <= {slo:g} ms at the worst site\n")
+        f.write(f"% SLA throughput (tx/s, summed over the sites): {slo_pct} at the worst site under each bound;"
+                " 0: broken at the first rate\n")
     print(f"Generated {output_tex}")
 
 
@@ -318,7 +353,7 @@ def sweep_text(clients, curve_last):
             f" so the curves end between {lo} and {hi} clients.")
 
 
-def rate_text(df, rates, curve_last, slo, slo_pct, arrival):
+def rate_text(df, rates, curve_last, slos, slo_pct, arrival):
     """How the offered rate per site was swept, for the caption of a rate sweep."""
     if not rates:
         return ""
@@ -329,19 +364,23 @@ def rate_text(df, rates, curve_last, slo, slo_pct, arrival):
         ratio = ratios.pop()
         text += " and doubling" if ratio == 2 else f", multiplied by about {ratio:g} at each step"
     lo, hi = min(curve_last), max(curve_last)
-    if slo is not None:
-        text += f"; each sweep stops at the first rate breaking the SLA"
+    text += "; each sweep runs until its system saturates"
     text += f", up to {hi:,} tx/s." if lo == hi else f", so the curves end between {lo:,} and {hi:,} tx/s."
     # The seconds between two transactions of a thread: its think time, plus the latency
     gaps = (df['clients_int'] / df['target_int']).dropna()
     arrivals = {"poisson": "Poisson", "deterministic": "evenly spaced"}.get(arrival, None)
+    if 'run' in df.columns:
+        reps = df.groupby(['protocol', 'ci', 'target_int'])['run'].nunique().max()
+        if reps > 1:
+            text += f" Each point is the median of {reps} runs, its bar their range."
     text += (" Each site runs \\textbf{long-lived sessions} (YCSB threads), one transaction in flight each, "
              + (f"with {arrivals} arrivals " if arrivals else "")
              + (f"every {gaps.min():.2g}\\,s or more per session; " if len(gaps) else "")
              + "\\textbf{latency from the intended send time} (no coordinated omission).")
-    if slo is not None:
-        text += (f" \\textbf{{SLA: {slo_pct} $\\le$ {slo:g}\\,ms at the worst site}} (dashed);"
-                 " a circle marks the SLA throughput of each curve.")
+    if slos:
+        bounds = ", ".join(f"{slo / 1000:g}" for slo in slos)
+        text += (f" \\textbf{{SLA: {slo_pct} at the worst site $\\le$ {bounds}\\,s}} (dashed);"
+                 f" a circle marks the SLA throughput of each curve under {slos[0] / 1000:g}\\,s.")
     return text
 
 
