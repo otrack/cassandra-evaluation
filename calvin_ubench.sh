@@ -14,18 +14,29 @@
 #
 # The experiment has two phases (--phase; only the saturation one by default):
 #  - saturation: at a fixed number of nodes per data center (--nodesperdc,
-#    default: 1, i.e. 1 partition), on 5 data centers (3 with --test), for each contention index, it increases the
-#    number of clients per site by a factor of 1.5 (as latency_throughput.sh
-#    does) to plot the latency against the throughput, and stops once both of
-#    them degrade (the system is saturated).  The number of clients of the
-#    peak throughput is saved in results/calvin_ubench_peak.csv.
-#    With --ramp, a single run per protocol and contention index goes through
+#    default: 1, i.e. 1 partition), on 5 data centers (3 with --test), for each
+#    contention index, it plots the latency against the throughput.  By default
+#    (rate mode) it follows docs/measuring-performance.md: it sweeps the offered
+#    rate per site (YCSB -p target, multiplied by 1.5 at each step), with
+#    enough long-lived client threads per site for the arrivals to stay open
+#    within the SLA (--headroom), measures the latency from the intended send
+#    time of each transaction (measurement.interval=both), and stops at the
+#    first rate that breaks the SLA: the --slo-pct latency at the worst site
+#    above --slo ms, an achieved throughput under 90% of the offered rate, or
+#    over 1% of failed transactions.  The SLA throughput (that of the last rate
+#    meeting it) is saved in results/calvin_ubench_sla.csv.
+#    With --clients (closed loop), it instead increases the number of clients
+#    per site by a factor of 1.5 (as latency_throughput.sh does), and stops
+#    once both latency and throughput degrade (the system is saturated).  The
+#    number of clients of the peak throughput is saved in
+#    results/calvin_ubench_peak.csv.
+#    With --ramp (closed loop too), a single run per protocol and contention index goes through
 #    the numbers of clients as stages (calvin.ramp of the workload, which runs
 #    the first n threads in the stage of n clients), instead of one run each.
 #  - scale: for each number of nodes per data center (--scale), contention
 #    index and proportion of multipartition transactions (--mp), it runs the
-#    peak number of clients of the saturation phase, scaled by the number of
-#    nodes, and 1.5 times as many, to plot the throughput against the number of
+#    SLA rate (in closed loop: the peak number of clients) of the saturation
+#    phase, scaled by the number of nodes, and 1.5 times as much, to plot the throughput against the number of
 #    nodes (Figure 5).
 #
 # The partitions of the workload follow the placement of the records by each
@@ -42,6 +53,7 @@ usage() {
     echo "Usage: $0 [--dry-run] [--test] [--no-pull] [--phase=PHASE] [--protocols=LIST] [--nodesperdc=N]"
     echo "          [--ci=LIST] [--clients=LIST] [--max-clients=N] [--records=N] [--scale=LIST] [--mp=LIST]"
     echo "          [--scale-clients=N] [--check-invariant[=true|false]] [--ramp] [--ramp-step=S] [--ramp-skip=S] [--ramp-delay=S] [--pareto] [--latency=pN]"
+    echo "          [--rates=LIST] [--min-rate=N] [--max-rate=N] [--slo=MS] [--slo-pct=pN] [--headroom=H] [--arrival=A] [--scale-rate=N]"
     echo "  --dry-run          Skip the experiment run; only parse existing data."
     echo "  --test             Small and short runs (20000 records per partition, 10s, 2 to 10"
     echo "                     clients/site, 1 and 2 nodes/DC), with containers right-sized to fit"
@@ -51,8 +63,22 @@ usage() {
     echo "  --protocols=LIST   Override the list of protocols to run (comma-separated)."
     echo "  --nodesperdc=N     Nodes per DC of the saturation phase (default: 1, on 5 DCs; 3 with --test)."
     echo "  --ci=LIST          Contention indexes to run (comma-separated, default: 0.0001,0.01)."
-    echo "  --clients=LIST     Clients per site of the saturation phase (comma-separated, default:"
-    echo "                     16, 24, 36, ..., multiplying by 1.5 up to --max-clients)."
+    echo "  --rates=LIST       Offered rates per site (tx/s) of the saturation phase (comma-separated, default:"
+    echo "                     --min-rate, multiplying by 1.5 up to --max-rate). The default rate mode: see above."
+    echo "  --min-rate=N       First rate per site of the default sweep (default: 100, 10 with --test)."
+    echo "  --max-rate=N       Largest rate per site of the default sweep (default: 6000, 200 with --test)."
+    echo "  --slo=MS           SLA bound in ms on the --slo-pct latency at the worst site (default: calvin.slo_ms in"
+    echo "                     exp.config, 1000)."
+    echo "  --slo-pct=pN       Percentile of the SLA (default: p99)."
+    echo "  --headroom=H       Threads per site = rate x H x SLA, capped at calvin.max_threads in exp.config"
+    echo "                     (default: 3): the arrivals stay open up to H times the SLA latency."
+    echo "  --arrival=A        Arrivals of each thread, deterministic or poisson (default: openloop_arrival in"
+    echo "                     exp.config, poisson)."
+    echo "  --scale-rate=N     Rate per site and per node of the scale phase, instead of the SLA rate of the"
+    echo "                     saturation phase."
+    echo "  --clients=LIST     Closed loop: clients per site of the saturation phase (comma-separated; with"
+    echo "                     --ramp or --max-clients alone, default: 16, 24, 36, ..., multiplying by 1.5 up to"
+    echo "                     --max-clients)."
     echo "  --max-clients=N    Largest number of clients per site of the default sweep (default: 2048, 1024 with --ramp)."
     echo "  --records=N        Number of records per partition (default: 1000000)."
     echo "  --ramp             Saturation phase: sweep the numbers of clients (--clients, --max-clients) as the"
@@ -62,7 +88,8 @@ usage() {
     echo "  --ramp-delay=S     Seconds between the end of the warm-up and the start of the first stage, which all the"
     echo "                     clients start together (default: 30); it must cover their set-up."
     echo "  --pareto           Plot only the Pareto frontier of each curve, not every point (default: every point)."
-    echo "  --latency=pN       Latency percentile of the saturation plot (default: p50, e.g. p99)."
+    echo "  --latency=pN       Latency percentile of the saturation plot (default: p50 in closed loop, --slo-pct in"
+    echo "                     rate mode, e.g. p99)."
     echo "  --ramp-skip=S      Seconds at the start of each stage left out of its results (default: 5)."
     echo "  --scale=LIST       Nodes per DC of the scale phase (comma-separated, default: 1,2,4)."
     echo "  --mp=LIST          Proportions of multipartition transactions of the scale phase"
@@ -93,7 +120,17 @@ ramp_step=30
 ramp_skip=5
 ramp_delay=30
 pareto=0
-latency=p50
+latency=""
+rates_override=""
+min_rate_override=""
+max_rate_override=""
+slo_ms=$(config calvin.slo_ms)
+slo_ms=${slo_ms:-1000}
+slo_pct=p99
+headroom=3
+arrival=$(config openloop_arrival)
+arrival=${arrival:-poisson}
+scale_rate=""
 check_invariant=$(config calvin.checkinvariant)
 for arg in "$@"; do
     case "$arg" in
@@ -154,6 +191,30 @@ for arg in "$@"; do
         --ramp-delay=*)
             ramp_delay="${arg#*=}"
             ;;
+        --rates=*)
+            rates_override=$(echo "${arg#*=}" | tr ',' ' ')
+            ;;
+        --min-rate=*)
+            min_rate_override="${arg#*=}"
+            ;;
+        --max-rate=*)
+            max_rate_override="${arg#*=}"
+            ;;
+        --slo=*)
+            slo_ms="${arg#*=}"
+            ;;
+        --slo-pct=*)
+            slo_pct="${arg#*=}"
+            ;;
+        --headroom=*)
+            headroom="${arg#*=}"
+            ;;
+        --arrival=*)
+            arrival="${arg#*=}"
+            ;;
+        --scale-rate=*)
+            scale_rate="${arg#*=}"
+            ;;
         --check-invariant)
             check_invariant=true
             ;;
@@ -181,6 +242,35 @@ case "${phase}" in
         ;;
 esac
 
+# Rate mode (the default) unless the closed loop is asked for
+rate_mode=1
+if [ -n "${clients_override}" ] || [ -n "${max_clients_override}" ] || [ "${ramp}" -eq 1 ] || [ -n "${scale_clients}" ]; then
+    rate_mode=0
+fi
+if [ "${rate_mode}" -eq 0 ] && { [ -n "${rates_override}" ] || [ -n "${min_rate_override}" ] || [ -n "${max_rate_override}" ] || [ -n "${scale_rate}" ]; }; then
+    echo "The rate options (--rates, --min-rate, --max-rate, --scale-rate) cannot go with the closed-loop ones"
+    echo "(--clients, --max-clients, --ramp, --scale-clients)"
+    usage
+    exit 1
+fi
+case "${arrival}" in
+    deterministic|poisson) ;;
+    *)
+        echo "Invalid --arrival / openloop_arrival: ${arrival} (deterministic or poisson)"
+        usage
+        exit 1
+        ;;
+esac
+if ! [[ "${slo_pct}" =~ ^p([1-9][0-9]?|100)$ ]]; then
+    echo "Invalid --slo-pct: ${slo_pct} (p1 to p100)"
+    usage
+    exit 1
+fi
+# The plot shows the percentile of the SLA in rate mode, the median otherwise
+if [ -z "${latency}" ]; then
+    if [ "${rate_mode}" -eq 1 ]; then latency=${slo_pct}; else latency=p50; fi
+fi
+
 check_invariant=${check_invariant:-false}
 case "${check_invariant}" in
     true|false) ;;
@@ -194,6 +284,7 @@ esac
 SATURATION_LOGDIR=${LOGDIR}/calvin_ubench
 SCALE_LOGDIR=${LOGDIR}/calvin_ubench/scale
 PEAK_FILE=${RESULTSDIR}/calvin_ubench_peak.csv
+SLA_FILE=${RESULTSDIR}/calvin_ubench_sla.csv
 mkdir -p ${SATURATION_LOGDIR} ${SCALE_LOGDIR}
 mkdir -p ${RESULTSDIR}
 
@@ -226,6 +317,14 @@ scale_values="1 2 4"
 min_clients=16
 max_clients=2048
 client_counts=""
+# Rate mode: the offered rate per site starts at min_rate and is multiplied by
+# 1.5 up to max_rate, unless --rates gives the list explicitly.
+min_rate=100
+max_rate=6000
+rate_values=""
+# Most client threads per site; past it the arrivals close before the SLA
+max_threads=$(config calvin.max_threads)
+max_threads=${max_threads:-4096}
 records=1000000
 dcs=5
 replication_factor=${dcs}
@@ -271,6 +370,8 @@ if [ "$test_run" -eq 1 ]; then
     WARMUP_EXECUTION_TIME=0
     min_clients=2
     max_clients=10
+    min_rate=10
+    max_rate=200
     scale_values="1 2"
     set_config maxexecutiontime 10
 fi
@@ -289,7 +390,20 @@ if [ -z "$client_counts" ]; then
         c=$(( (c * 3 + 1) / 2 ))
     done
 fi
+[ -n "$min_rate_override" ] && min_rate="$min_rate_override"
+[ -n "$max_rate_override" ] && max_rate="$max_rate_override"
+rate_values="${rates_override}"
+if [ -z "$rate_values" ]; then
+    r=${min_rate}
+    while [ ${r} -le ${max_rate} ]; do
+        rate_values="${rate_values} ${r}"
+        r=$(( (r * 3 + 1) / 2 ))
+    done
+fi
 [ -n "$records_override" ] && records="$records_override"
+if [ "${rate_mode}" -eq 1 ]; then
+    log "Rate mode: rates per site ${rate_values# }; SLA ${slo_pct} <= ${slo_ms}ms at the worst site; ${arrival} arrivals; headroom ${headroom}"
+fi
 saturation_mp=$(echo ${mp_values} | awk '{print $1}')
 
 maxexecutiontime=$(config maxexecutiontime)
@@ -315,6 +429,52 @@ global_tput_latency() {
     else
         echo "0 0"
     fi
+}
+
+# The client threads per site for an offered rate of $1 tx/s per site: enough
+# for each thread to stay idle (thinking) up to headroom times the SLA latency,
+# so that the arrivals stay open (no coordinated omission) while the SLA holds.
+threads_for() {
+    local rate=$1
+    local n=$(( (rate * headroom * slo_ms + 999) / 1000 ))
+    [ "${n}" -lt 1 ] && n=1
+    if [ "${n}" -gt "${max_threads}" ]; then
+        log "Capping the threads at ${max_threads} for ${rate} tx/s per site (calvin.max_threads): the arrivals close beyond $(( max_threads * 1000 / rate ))ms of latency"
+        n=${max_threads}
+    fi
+    echo ${n}
+}
+
+# Prints, for the rate-mode run logged in $1: the throughput (tx/s) summed over
+# the data centers, the worst ${slo_pct} latency (ms) of the data centers,
+# measured from the intended start time, and the failed transactions (%).
+sla_check() {
+    local output_file=$1
+    local pct=${slo_pct#p}
+    local files=()
+    for i in $(seq 1 ${dcs}); do
+        local f="${output_file%.dat}_$(get_location ${i} ${LOCATIONS_FILE}).dat"
+        [ -f "${f}" ] && files+=("${f}")
+    done
+    # A site without a log did not run: the SLA cannot hold
+    if [ ${#files[@]} -lt ${dcs} ]; then
+        echo "0 999999 100"
+        return
+    fi
+    awk -F',' -v pct="${pct}" '
+        function num(x) { gsub(/[[:space:]]/, "", x); return x + 0 }
+        FNR == 1 { file++ }
+        /^\[OVERALL\], Throughput\(ops\/sec\),/ { tput += num($3) }
+        $1 == "[Intended-TX-READMODIFYWRITE]" && $2 ~ "^ " pct "thPercentileLatency" {
+            v = num($3); if (v > worst) worst = v; seen[file] = 1
+        }
+        $1 == "[TX-READMODIFYWRITE]" && $2 ~ /Operations/ { ok += num($3) }
+        $1 == "[TX-READMODIFYWRITE-FAILED]" && $2 ~ /Operations/ { failed += num($3) }
+        END {
+            # A data center without the intended latency did not run: fail the check
+            for (f = 1; f <= file; f++) if (!(f in seen)) worst = 1e12
+            printf "%d %d %.2f\n", tput + 0.5, worst / 1000, (ok + failed > 0 ? 100 * failed / (ok + failed) : 100)
+        }' "${files[@]}"
 }
 
 # The partitioner of the Calvin workload matching how protocol $1 places the
@@ -357,10 +517,18 @@ configure_deployment() {
 # Runs protocol $1 with $2 nodes per data center, contention index $3, a
 # proportion $4 of multipartition transactions and $5 clients per site, logging
 # in directory $6; the first run of a deployment ($7=1) creates and loads it.
-# Sets run_tput and run_latency to the throughput and latency of the run, and run_output_file to its log.
+# With $8, each site offers $8 tx/s (YCSB -p target, i.e. per client process),
+# with ${arrival} arrivals, and latencies are also measured from the intended
+# start times.
+# Sets run_tput and run_latency to the throughput and latency of the run, and run_output_file to its log;
+# with a rate, also sla_tput, sla_latency and sla_failed (sla_check).
 run_calvin() {
-    local proto=$1 npd=$2 ci=$3 mp=$4 clients=$5 logdir=$6 create=$7
+    local proto=$1 npd=$2 ci=$3 mp=$4 clients=$5 logdir=$6 create=$7 rate=${8:-}
     local ts output_file
+    local rate_opts=()
+    if [ -n "${rate}" ]; then
+        rate_opts=(-p target=${rate} -p target.arrival=${arrival} -p measurement.interval=both)
+    fi
     ts=$(date +%Y%m%d%H%M%S%N)
     output_file="${logdir}/${proto}_${dcs}_${workload}_${ts}.dat"
     run_benchmark ${proto} ${clients} ${dcs} ${replication_factor} ${workload_type} ${workload} \
@@ -371,9 +539,43 @@ run_calvin() {
         -p calvin.mpproportion=${mp} \
         -p calvin.checkinvariant=${check_invariant} \
         -p maxexecutiontime=${maxexecutiontime} \
-        "${run_calvin_extra[@]}"
+        "${rate_opts[@]}" "${run_calvin_extra[@]}"
     run_output_file=${output_file}
     read -r run_tput run_latency <<< "$(global_tput_latency ${output_file})"
+    if [ -n "${rate}" ]; then
+        read -r sla_tput sla_latency sla_failed <<< "$(sla_check ${output_file})"
+    fi
+}
+
+# The saturation phase of protocol $1 at contention index $2 in rate mode,
+# creating the deployment first if $3=1.
+rate_sweep() {
+    local p=$1 ci=$2 create=$3
+    local best_rate=0 best_threads=0 best_tput=0 best_latency=0
+    for rate in ${rate_values}
+    do
+        local threads
+        threads=$(threads_for ${rate})
+        run_calvin ${p} ${saturation_nodesperdc} ${ci} ${saturation_mp} ${threads} ${SATURATION_LOGDIR} ${create} ${rate}
+        create=0
+        local offered=$(( rate * dcs ))
+        log "Rate ${p} (CI=${ci}, ${rate} tx/s/site, ${threads} threads/site): ${sla_tput}/${offered} tx/s, worst ${slo_pct} ${sla_latency}ms, ${sla_failed}% failed"
+        local why=""
+        if [ "${sla_latency}" -gt "${slo_ms}" ]; then
+            why="worst ${slo_pct} ${sla_latency}ms > ${slo_ms}ms"
+        elif [ $(( sla_tput * 10 )) -lt $(( offered * 9 )) ]; then
+            why="throughput ${sla_tput} tx/s < 90% of the offered ${offered} tx/s"
+        elif awk -v f="${sla_failed}" 'BEGIN{exit !(f > 1)}'; then
+            why="${sla_failed}% failed transactions > 1%"
+        fi
+        if [ -n "${why}" ]; then
+            log "SLA broken for ${p} (CI=${ci}) at ${rate} tx/s per site: ${why}, stopping the sweep"
+            break
+        fi
+        best_rate=${rate}; best_threads=${threads}; best_tput=${sla_tput}; best_latency=${sla_latency}
+    done
+    log "SLA throughput of ${p} (CI=${ci}, ${saturation_nodesperdc} node(s)/DC): ${best_tput} tx/s at ${best_rate} tx/s per site (${slo_pct} ${best_latency}ms <= ${slo_ms}ms)"
+    echo "${p},${ci},${best_rate},${best_threads},${best_tput},${best_latency},${slo_ms}" >> ${SLA_FILE}
 }
 
 # Extra arguments of the YCSB run of run_calvin (the ramp)
@@ -406,7 +608,11 @@ ramp_run() {
 }
 
 saturation_phase() {
-    echo "protocol,ci,clients,tput" > ${PEAK_FILE}
+    if [ "${rate_mode}" -eq 1 ]; then
+        echo "protocol,ci,rate,threads,tput,${slo_pct}_ms,slo_ms" > ${SLA_FILE}
+    else
+        echo "protocol,ci,clients,tput" > ${PEAK_FILE}
+    fi
     for p in ${protocols}
     do
         rm -f ${SATURATION_LOGDIR}/*${p}*
@@ -421,6 +627,11 @@ saturation_phase() {
             prev_throughput=-1
             peak_clients=0
             peak_throughput=-1
+            if [ "${rate_mode}" -eq 1 ]; then
+                rate_sweep ${p} ${ci} ${do_create_and_load}
+                do_create_and_load=0
+                continue
+            fi
             if [ "${ramp}" -eq 1 ]; then
                 ramp_run ${p} ${ci} ${do_create_and_load}
                 do_create_and_load=0
@@ -489,6 +700,26 @@ scale_clients_for() {
     echo $(( per_node * npd ))
 }
 
+# The rate per site of the scale phase for protocol $1, contention index $2 and
+# $3 nodes per data center: the SLA rate of the saturation phase, scaled by the
+# number of nodes.
+scale_rate_for() {
+    local proto=$1 ci=$2 npd=$3
+    local per_node
+    if [ -n "${scale_rate}" ]; then
+        per_node=${scale_rate}
+    else
+        local sla
+        sla=$(awk -F',' -v p="${proto}" -v ci="${ci}" '$1 == p && $2 + 0 == ci + 0 {print $3}' ${SLA_FILE} 2>/dev/null | tail -1)
+        if [ -z "${sla}" ] || [ "${sla}" -le 0 ]; then
+            error "No SLA rate for ${proto} (CI=${ci}) in ${SLA_FILE}: run the saturation phase or pass --scale-rate"
+            exit 1
+        fi
+        per_node=$(( (sla + saturation_nodesperdc - 1) / saturation_nodesperdc ))
+    fi
+    echo $(( per_node * npd ))
+}
+
 scale_phase() {
     for p in ${protocols}
     do
@@ -505,13 +736,24 @@ scale_phase() {
             do
                 for mp in ${mp_values}
                 do
-                    base=$(scale_clients_for ${p} ${ci} ${npd}) || exit 1
-                    for clients in ${base} $(( (base * 3 + 1) / 2 ))
-                    do
-                        run_calvin ${p} ${npd} ${ci} ${mp} ${clients} ${SCALE_LOGDIR} ${do_create_and_load}
-                        do_create_and_load=0
-                        log "Scale ${p} (CI=${ci}, mp=${mp}, ${npd} node(s)/DC, ${clients} clients/site): ${run_tput} tx/s, ${run_latency}ms"
-                    done
+                    if [ "${rate_mode}" -eq 1 ]; then
+                        base=$(scale_rate_for ${p} ${ci} ${npd}) || exit 1
+                        for rate in ${base} $(( (base * 3 + 1) / 2 ))
+                        do
+                            threads=$(threads_for ${rate})
+                            run_calvin ${p} ${npd} ${ci} ${mp} ${threads} ${SCALE_LOGDIR} ${do_create_and_load} ${rate}
+                            do_create_and_load=0
+                            log "Scale ${p} (CI=${ci}, mp=${mp}, ${npd} node(s)/DC, ${rate} tx/s/site, ${threads} threads/site): ${sla_tput} tx/s, worst ${slo_pct} ${sla_latency}ms"
+                        done
+                    else
+                        base=$(scale_clients_for ${p} ${ci} ${npd}) || exit 1
+                        for clients in ${base} $(( (base * 3 + 1) / 2 ))
+                        do
+                            run_calvin ${p} ${npd} ${ci} ${mp} ${clients} ${SCALE_LOGDIR} ${do_create_and_load}
+                            do_create_and_load=0
+                            log "Scale ${p} (CI=${ci}, mp=${mp}, ${npd} node(s)/DC, ${clients} clients/site): ${run_tput} tx/s, ${run_latency}ms"
+                        done
+                    fi
                     # Without multipartition transactions, a single partition
                     # gives the same run whatever the proportion
                     [ "${npd}" -eq 1 ] && break
@@ -550,7 +792,15 @@ debug "Plotting..."
 # for the caption, when every saturation run used the same one
 record_counts=$(grep -ohs -m1 'recordcount=[0-9]*' ${SATURATION_LOGDIR}/*.dat | sort -u)
 [ "$(echo "${record_counts}" | grep -c .)" -eq 1 ] && records_arg="--records=${record_counts#*=}"
-python3 ${DIR}/calvin_ubench.py $([ "${pareto}" -eq 1 ] && echo --pareto) --latency=${latency} ${records_arg} ${RESULTSDIR}/calvin_ubench.csv ${RESULTSDIR}/calvin_ubench.tex \
+# The SLA of a rate sweep, for its line on the plot and the caption (from the
+# logs, so that --dry-run plots it too)
+slo_args=""
+if grep -qs -m1 'Intended-TX-READMODIFYWRITE' ${SATURATION_LOGDIR}/*.dat; then
+    arrivals=$(grep -ohs -m1 'target\.arrival=[a-z]*' ${SATURATION_LOGDIR}/*.dat | sort -u)
+    slo_args="--slo=${slo_ms} --slo-pct=${slo_pct}"
+    [ "$(echo "${arrivals}" | grep -c .)" -eq 1 ] && slo_args+=" --arrival=${arrivals#*=}"
+fi
+python3 ${DIR}/calvin_ubench.py $([ "${pareto}" -eq 1 ] && echo --pareto) --latency=${latency} ${records_arg} ${slo_args} ${RESULTSDIR}/calvin_ubench.csv ${RESULTSDIR}/calvin_ubench.tex \
     ${RESULTSDIR}/calvin_ubench_scale.csv ${RESULTSDIR}/calvin_ubench_scale.tex
 
 for job in calvin_ubench calvin_ubench_scale; do

@@ -121,7 +121,10 @@ run_ycsb() {
         local i=0
         while [ $i -lt ${#extra_opts[@]} ]; do
             if [ "${extra_opts[$i]}" == "-p" ] && [ $((i+1)) -lt ${#extra_opts[@]} ] && \
-               { [[ "${extra_opts[$((i+1))]}" == maxexecutiontime=* ]] || [[ "${extra_opts[$((i+1))]}" == calvin.ramp* ]] || [[ "${extra_opts[$((i+1))]}" == db.tracing=* ]] || [[ "${extra_opts[$((i+1))]}" == tiga.openloop.* ]]; }; then
+               { [[ "${extra_opts[$((i+1))]}" == maxexecutiontime=* ]] || [[ "${extra_opts[$((i+1))]}" == calvin.ramp* ]] || [[ "${extra_opts[$((i+1))]}" == db.tracing=* ]] || [[ "${extra_opts[$((i+1))]}" == tiga.openloop.* ]] || \
+                 [[ "${extra_opts[$((i+1))]}" == target=* ]] || [[ "${extra_opts[$((i+1))]}" == target.arrival=* ]] || \
+                 [[ "${extra_opts[$((i+1))]}" == measurement.interval=* ]]; }; then
+                # The load runs unthrottled, and its latencies are not measured.
                 i=$((i+2))
             else
                 filtered_opts+=("${extra_opts[$i]}")
@@ -294,6 +297,25 @@ run_ycsb() {
 	extra_opts_str+=" -p hosts=$hosts -p port=$port \
 -p cassandra.writeconsistencylevel=$consistency_level \
 -p cassandra.readconsistencylevel=$consistency_level"
+    fi
+
+    # Kind of client threads of the run phase (YCSB client.threads).  Virtual
+    # threads make thousands of mostly idle sessions cheap -- a rate sweep
+    # runs one long-lived session per thread at a low rate each -- but a
+    # binding that blocks in native code (JNI: tiga, swiftpaxos) pins the
+    # carrier of a virtual thread, capping the transactions in flight at
+    # ycsb_cpus.  "auto" (default) picks virtual for the bindings that block in
+    # Java (cassandra-cql, jdbc) and platform threads for the others.
+    if [ "$action" == "run" ]; then
+        local client_threads=$(config ycsb.client_threads)
+        client_threads=${client_threads:-auto}
+        if [ "${client_threads}" == "auto" ]; then
+            case "${ycsb_client}" in
+                cassandra-cql|jdbc) client_threads=virtual ;;
+                *) client_threads=platform ;;
+            esac
+        fi
+        extra_opts_str+=" -p client.threads=${client_threads}"
     fi
 
     local java_opts="-Dorg.slf4j.simpleLogger.defaultLogLevel=info"

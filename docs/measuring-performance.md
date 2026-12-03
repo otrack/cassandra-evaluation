@@ -150,12 +150,49 @@ The methodology:
 
 Caveats:
 
-- Each thread's schedule is regular, so the combined arrivals are smoother than
-  Poisson. Queueing near the knee is somewhat understated, unless the
-  schedule is randomized.
+- With YCSB's default schedule each thread is regular, so the combined
+  arrivals are smoother than Poisson and queueing near the knee is somewhat
+  understated. Our fork adds `-p target.arrival=poisson`: exponential gaps of
+  mean N/X per thread, so the merged stream per site is Poisson. A late
+  transaction is still never skipped, and its intended time stays on the
+  schedule.
 - Thousands of threads per site also mean thousands of connections. Check that
   each binding sets them up correctly; in our Tiga runs, 256 clients per site
   produced exactly 256 × 3 client errors.
+
+### Thousands of sessions on one client machine: virtual threads
+
+A session is a blocking YCSB thread, so a site needs N = X × H × SLA threads,
+e.g. 3,000–4,000. Our fork builds with Java 21 (`<release>21</release>`;
+the image already ran on a JDK 21 runtime) and adds `-p client.threads=virtual`,
+which runs each session on a virtual thread instead of an OS thread. The client
+model does not change, one blocking session with one transaction in flight; only
+its cost on the client machine does. With the in-memory `basic` binding, 4,000
+sessions at 2,000 ops/s in total and 50 ms per operation:
+
+| Threads | Achieved | OS threads | Peak RSS |
+|---|---|---|---|
+| platform | 1,974 ops/s | 4,028 | 345 MB |
+| virtual | 1,987 ops/s | 41 | 176 MB |
+
+A binding that blocks in native code pins the carrier thread of a virtual
+thread, which caps the transactions in flight at the number of carriers
+(`ycsb_cpus`). Tiga's client and the SwiftPaxos (Janus) client are JNI, so the
+harness keeps them on platform threads (`ycsb.client_threads=auto`); the
+Cassandra and PostgreSQL drivers block in Java and run on virtual threads.
+`synchronized` also pins on JDK 21 (fixed in JDK 24, JEP 491); check a new
+binding with `-Djdk.tracePinnedThreads=full`.
+
+### In `calvin_ubench.sh`
+
+The rate mode is the default: `--rates` (or `--min-rate`/`--max-rate`, ×1.5),
+`--slo` and `--slo-pct` (default p99 ≤ `calvin.slo_ms` at the worst site),
+`--headroom` (threads per site = rate × H × SLA, capped at
+`calvin.max_threads`) and `--arrival`. A sweep stops at the first rate where
+the SLA breaks, the achieved throughput falls under 90% of the offered rate, or
+over 1% of the transactions fail. The SLA throughputs are in
+`results/calvin_ubench_sla.csv`. `--clients` or `--ramp` select the former
+closed-loop sweep.
 
 ## References
 

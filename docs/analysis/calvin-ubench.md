@@ -445,6 +445,14 @@ nothing is wrong today — but the parameter reads as a control and is not one.
 
 #### B8 — The client is closed-loop; YCSB's intended-throughput measurement is unused
 
+> **Resolved (2026-12):** the saturation phase now sweeps the offered rate by default
+> (`-p target`, Poisson arrivals, `measurement.interval=both`) and stops at the first SLA
+> violation on the intended p99 at the worst site; see `docs/measuring-performance.md`.
+> The closed-loop sweep remains behind `--clients` / `--ramp`. Note also that YCSB records the
+> intended series in `DBWrapper` for every operation (`[Intended-TX-READMODIFYWRITE]`), so the
+> second paragraph below was wrong: the series is produced with `-p measurement.interval=both`, it was
+> only dropped by `parse_ycsb_to_csv.sh`.
+
 `ops_per_thread = 0` (`:166`) → `operationcount = 0` → each of the `clients` threads issues
 transactions in a loop until `maxexecutiontime = 60`. Concurrency is therefore *imposed* as
 `clients × ndc` in flight. Calvin's own client is open-loop: it issues at a fixed rate regardless

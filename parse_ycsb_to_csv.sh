@@ -11,7 +11,10 @@ header="protocol,nodes,workload,conflict_rate,dc,op,clients,tput,avg_latency_us"
 for p in $(seq 1 100); do
     header="$header,p$p"
 done
-header="$header,failed,fast_path,medium_path,slow_path,ephemeral_path,partitions,mp"
+# target: the offered rate (YCSB -p target, ops/s per client process, i.e. per
+# site), empty for an unthrottled (closed-loop) run.  Last, so that the
+# positions of the other columns do not change.
+header="$header,failed,fast_path,medium_path,slow_path,ephemeral_path,partitions,mp,target"
 echo "$header"
 
 # Process a single file, outputting CSV rows
@@ -66,6 +69,12 @@ process_file() {
         is_calvin     = 0
         partitions    = "NA"
         mp            = "NA"
+        target        = ""
+    }
+
+    # Offered rate (-p target=N), from the command line the client echoes
+    target == "" && match($0, /[ \t]target=[0-9]+/) {
+        target = substr($0, RSTART + 8, RLENGTH - 8)
     }
 
     # Extract clients: handle both "-threads 64" and "-threads=64"
@@ -192,7 +201,12 @@ process_file() {
     }
 
     END {
-        n_ops = split("read insert update scan readmodifywrite tx-readmodifywrite", ops, " ")
+        # The intended-* series (measurement.interval=both) measure from the
+        # intended start time of each operation, i.e. including any lag of a
+        # throttled client behind its schedule.
+        n_ops = split("read insert update scan readmodifywrite tx-readmodifywrite " \
+                      "intended-read intended-insert intended-update intended-scan " \
+                      "intended-readmodifywrite intended-tx-readmodifywrite", ops, " ")
         for (o = 1; o <= n_ops; o++) {
             op  = ops[o]
             row = protocol "," nodes "," workload "," conflict_rate "," dc \
@@ -208,7 +222,7 @@ process_file() {
                 fail = (op in op_fail) ? op_fail[op] : 0
                 total = succ + fail
                 if (total > 0) failed_pct = fail / total * 100
-                print row "," sprintf("%.4f", failed_pct) "," fast_path "," medium_path "," slow_path "," ephemeral_path "," partitions "," mp
+                print row "," sprintf("%.4f", failed_pct) "," fast_path "," medium_path "," slow_path "," ephemeral_path "," partitions "," mp "," target
             }
         }
     }
