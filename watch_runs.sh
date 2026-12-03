@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: ./watch_runs.sh <log of the experiment script>
+# Usage: ./watch_runs.sh <log of the experiment script> [<state file>]
 #
 # Watches a running calvin_ubench.sh campaign and prints one line per event:
 #  - each run whose site logs are all complete, checked by check_run.py
@@ -9,16 +9,23 @@
 # Only the runs and loads that finish after it starts are reported.  Meant to
 # be streamed into a monitor (e.g. Claude Code's Monitor tool) for the whole
 # campaign: act on the first SUSPECT line instead of letting it run for hours.
+# With a state file, a restarted watcher (e.g. after a monitor timeout) also
+# reports what finished while it was down: the file keeps what was reported.
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "${DIR}" || exit 1
 LOG=$1
 DIRS="logs/calvin_ubench logs/calvin_ubench/duration"
 
-seen=$(mktemp)
-trap 'rm -f "${seen}"; kill 0' EXIT
+seen=$2
+if [ -z "${seen}" ]; then
+    seen=$(mktemp)
+    trap 'rm -f "${seen}"; kill 0' EXIT
+else
+    trap 'kill 0' EXIT
+fi
 # What has already finished (a run or a load still in progress is reported when it ends)
-for d in ${DIRS}; do
+[ -s "${seen}" ] || for d in ${DIRS}; do
     for f in ${d}/*_Ashburn.dat; do
         [ -f "${f}" ] || continue
         p=${f%_Ashburn.dat}
@@ -40,7 +47,11 @@ while true; do
             p=${f%_Ashburn.dat}
             grep -qxF "${p}" "${seen}" && continue
             n=$(grep -l "^\[OVERALL\], RunTime" ${p}_[A-Z]*.dat 2>/dev/null | wc -l)
-            [ "${n}" -ge 5 ] || continue
+            if [ "${n}" -lt 5 ]; then
+                # A run whose site logs stopped changing 8 minutes ago (past the harness's
+                # wait for a client) is over, even if a site never finished: report it too
+                [ -n "$(find ${p}_[A-Z]*.dat -mmin -8 2>/dev/null)" ] && continue
+            fi
             echo "${p}" >> "${seen}"
             python3 "${DIR}/check_run.py" "${p}"
         done

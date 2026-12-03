@@ -4,16 +4,17 @@ parameters and the closed-loop AWS baselines (results/calvin_ubench_closed_aws.c
 or SUSPECT with the reasons.  Usage: check_run.py <log prefix>...  (logs/calvin_ubench/<proto>_<dcs>_calvin_<ts>)"""
 import glob, re, sys, os
 
-# Per site (p50, p99) in ms at low load: the smallest closed-loop run of the AWS campaign, CI=0.0001
+# Per protocol, site and contention index, (p50, p99) in ms at low load: the smallest closed-loop run
+# of the AWS campaign
 def _baselines(csv="results/calvin_ubench_closed_aws.csv"):
     import csv as _csv
     out = {}
     try:
-        rows = [r for r in _csv.DictReader(open(csv)) if r["op"] == "tx-readmodifywrite" and float(r["conflict_rate"]) == 0.0001]
+        rows = [r for r in _csv.DictReader(open(csv)) if r["op"] == "tx-readmodifywrite"]
     except (OSError, ValueError, KeyError):
         return out
     for r in rows:
-        key = (r["protocol"], r["dc"])
+        key = (r["protocol"], r["dc"], float(r["conflict_rate"]))
         if key not in out or int(r["clients"]) < out[key][0]:
             out[key] = (int(r["clients"]), float(r["p50"]), float(r["p99"]))
     return {k: (v[1], v[2]) for k, v in out.items()}
@@ -60,13 +61,16 @@ def check(prefix, expected_s=None):
             issues.append(f"{site}: {100*fail/(ok+fail):.1f}% failed")
         if ip99 and ip99 > 1.25 * p99 + 50000:
             issues.append(f"{site}: intended p99 {ip99/1000:.0f} vs {p99/1000:.0f} ms (client lag)")
-        base = BASE.get((proto, site))
+        m = re.search(r"contentionindex=([0-9.eE-]+)", t)
+        base = BASE.get((proto, site, float(m.group(1)) if m else 0.0001))
         if rate and rate <= LOW_RATE and p50:
             if base and abs(p50 / 1000 - base[0]) > 0.35 * base[0] + 30:
                 issues.append(f"{site}: p50 {p50/1000:.0f} ms vs baseline {base[0]:.0f}")
             if base and p99 / 1000 > 2 * base[1] + 100:
                 issues.append(f"{site}: p99 {p99/1000:.0f} ms vs baseline {base[1]:.0f}")
-            if p99 > 4 * p50 + 100000:
+            # Without a baseline: a tail far above the median (at high contention, the baseline's own
+            # tail is long, so its p99 is the reference)
+            if not base and p99 > 4 * p50 + 100000:
                 issues.append(f"{site}: tail p99 {p99/1000:.0f} ms = {p99/p50:.0f}x p50")
         if errs > 20:
             issues.append(f"{site}: {errs} error lines")
