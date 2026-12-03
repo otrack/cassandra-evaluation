@@ -17,9 +17,14 @@ DIRS="logs/calvin_ubench logs/calvin_ubench/duration"
 
 seen=$(mktemp)
 trap 'rm -f "${seen}"; kill 0' EXIT
+# What has already finished (a run or a load still in progress is reported when it ends)
 for d in ${DIRS}; do
-    ls ${d}/*_Ashburn.dat 2>/dev/null | sed 's/_Ashburn\.dat$//'
-    ls ${d}/*.load 2>/dev/null
+    for f in ${d}/*_Ashburn.dat; do
+        [ -f "${f}" ] || continue
+        p=${f%_Ashburn.dat}
+        [ "$(grep -l "^\[OVERALL\], RunTime" ${p}_[A-Z]*.dat 2>/dev/null | wc -l)" -ge 5 ] && echo "${p}"
+    done
+    grep -l "^\[OVERALL\], RunTime" ${d}/*.load 2>/dev/null
 done > "${seen}"
 
 if [ -n "${LOG}" ]; then
